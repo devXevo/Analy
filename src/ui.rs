@@ -253,10 +253,11 @@ fn draw_dashboard(f: &mut Frame, app: &App, area: Rect) {
     // Keep the date visible: drop the clock first when both cannot fit.
     let time = Local::now().format("%H:%M:%S").to_string();
     let title_w: usize = periods.iter().map(|s| s.width()).sum();
-    let meta = if title_w + date.len() + 1 + time.len() + 6 > summary.width as usize {
+    let combined = format!("{date} · {time}");
+    let meta = if title_w + combined.len() + 6 > summary.width as usize {
         date
     } else {
-        format!("{date} · {time}")
+        combined
     };
     let inner = pane(theme, f, summary, Line::from(periods), meta, false);
     render_summary(f, inner, app);
@@ -433,7 +434,9 @@ fn render_summary(f: &mut Frame, a: Rect, app: &App) {
         f.render_widget(Line::styled("│", theme.grid), row(divider, i));
     }
     centered(f, left, 0, "Peak hour", theme.text);
-    if peak.is_some() && a.height >= 7 && left.width >= 19 {
+    // Height >= 8: at 7 the block's last row (row 5) collides with the
+    // `Now` line drawn at height - 2.
+    if peak.is_some() && a.height >= 8 && left.width >= 19 {
         block_text(
             f,
             Rect {

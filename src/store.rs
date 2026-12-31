@@ -11,6 +11,10 @@ pub struct Store {
     // Session row is inserted/updated in the DB on every sample, so a crash
     // loses at most one poll interval -- flush() only drops the pointer.
     open: Option<OpenSession>,
+    // Single-sample sessions whose prune DELETE failed (e.g. SQLITE_BUSY),
+    // remembered so a later close retries instead of losing the deletion
+    // when `open` is replaced by the next session.
+    pending_prune: Vec<i64>,
 }
 
 struct OpenSession {
@@ -50,7 +54,11 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS idx_sessions_time ON sessions(started_at);",
         )?;
-        Ok(Store { conn, open: None })
+        Ok(Store {
+            conn,
+            open: None,
+            pending_prune: Vec::new(),
+        })
     }
 
     pub fn load_theme(&self) -> Result<&'static Theme> {
@@ -138,9 +146,20 @@ impl Store {
     /// not the (float-derived) seconds value, decides: a genuine two-poll
     /// session can truncate to 0s and must be preserved.
     fn close_open(&mut self) {
-        // Peek first: if the prune DELETE fails (e.g. SQLITE_BUSY), keep the
-        // session in `open` so the next close attempt retries instead of
-        // losing the deletion. Errors are not propagated: crashing the TUI
+        // Retry prunes remembered from earlier failures first.
+        let pending = std::mem::take(&mut self.pending_prune);
+        for id in pending {
+            if self
+                .conn
+                .execute("DELETE FROM sessions WHERE id = ?1", params![id])
+                .is_err()
+            {
+                self.pending_prune.push(id);
+            }
+        }
+        // If this session's prune DELETE fails (e.g. SQLITE_BUSY), remember
+        // its id for the next close instead of losing the deletion when
+        // `open` is replaced. Errors are not propagated: crashing the TUI
         // over a cosmetic 0s-row prune is worse than the row surviving.
         if let Some(o) = &self.open {
             if o.samples < 2
@@ -148,8 +167,9 @@ impl Store {
                     .conn
                     .execute("DELETE FROM sessions WHERE id = ?1", params![o.id])
                     .is_err()
+                && !self.pending_prune.contains(&o.id)
             {
-                return;
+                self.pending_prune.push(o.id);
             }
         }
         self.open = None;
@@ -257,17 +277,31 @@ mod tests {
         let other = Connection::open(&db).unwrap();
         other.execute_batch("BEGIN EXCLUSIVE;").unwrap();
         store.close_session();
-        assert!(store.open.is_some(), "failed DELETE must keep the pending prune");
+        assert!(
+            store.pending_prune.len() == 1,
+            "failed DELETE must remember the session for retry"
+        );
 
         other.execute_batch("ROLLBACK;").unwrap();
         drop(other);
-        store.close_session();
-        assert!(store.open.is_none(), "retry must complete the prune");
+        // The next ingest's close retries the remembered prune, even though
+        // the failed-prune session is no longer in `open`.
+        store
+            .ingest(&sample("real.exe", t0 + chrono::Duration::seconds(2)), &cfg)
+            .unwrap();
+        assert!(
+            store.pending_prune.is_empty(),
+            "ingest must retry the remembered prune"
+        );
+        store
+            .ingest(&sample("real.exe", t0 + chrono::Duration::seconds(4)), &cfg)
+            .unwrap();
+        store.flush();
         let count: i64 = store
             .conn
             .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(count, 0);
+        assert_eq!(count, 1, "only the real session survives");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
